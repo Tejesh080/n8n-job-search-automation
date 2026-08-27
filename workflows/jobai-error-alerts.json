@@ -1,0 +1,83 @@
+{
+  "name": "JobAI - Error Alerts",
+  "meta": {
+    "note": "Sanitized for public release. Search for YOUR_ to find every value you need to replace. Credentials must be recreated in your own n8n instance."
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Australia/Adelaide",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "nodes": [
+    {
+      "parameters": {},
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        -160,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// The Error Trigger fires for two different kinds of failure and the payload\n// is not the same shape for both:\n//   - a node threw mid-run      -> data.execution.{ id, url, error, lastNodeExecuted }\n//   - a trigger/poll failed     -> data.trigger.{ error, mode } and no execution block\n// Read both so a trigger failure doesn't come through as an empty message.\nconst data = $input.first().json || {};\n\nconst workflow = data.workflow || {};\nconst execution = data.execution || {};\nconst trigger = data.trigger || {};\n\nconst failure = execution.error || trigger.error || {};\n\n// Telegram HTML parse mode rejects unescaped &, < and >.\nfunction esc(text) {\n  return String(text === null || text === undefined ? \"\" : text)\n    .replace(/&/g, \"&amp;\")\n    .replace(/</g, \"&lt;\")\n    .replace(/>/g, \"&gt;\");\n}\n\nfunction clip(text, max) {\n  const s = String(text || \"\").trim();\n  return s.length > max ? s.slice(0, max) + \"…\" : s;\n}\n\nconst workflowName = workflow.name || \"Unknown workflow\";\nconst failedNode =\n  failure.node?.name ||\n  execution.lastNodeExecuted ||\n  \"(trigger)\";\n\n// error.message is usually the useful one. Some node errors only populate\n// description, and an HTTP failure hides the real cause in the response body.\nconst message =\n  failure.message ||\n  failure.description ||\n  failure.reason?.message ||\n  \"No error message\";\n\nconst httpCode = failure.httpCode || failure.status || \"\";\n\nconst lines = [\n  \"❌ <b>\" + esc(workflowName) + \"</b>\",\n  \"\",\n  \"Node: <b>\" + esc(failedNode) + \"</b>\",\n  \"Error: \" + esc(clip(message, 500))\n];\n\nif (httpCode) lines.push(\"HTTP: \" + esc(httpCode));\n\nconst mode = execution.mode || trigger.mode || \"\";\nif (mode) lines.push(\"Mode: \" + esc(mode));\n\nif (execution.id) lines.push(\"Run: <code>\" + esc(execution.id) + \"</code>\");\n\n// execution.url is only present when N8N_EDITOR_BASE_URL / WEBHOOK_URL is set\n// on the instance. n8n cloud sets it; a bare self-hosted install may not.\nif (execution.url) {\n  lines.push(\"\");\n  lines.push('› <a href=\"' + esc(execution.url) + '\">Open the failed run</a>');\n}\n\nreturn [{ json: { telegramMessage: lines.join(\"\\n\") } }];\n"
+      },
+      "name": "Format Error Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        60,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "name": "Send Error to Telegram",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        280,
+        0
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Format Error Message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Error Message": {
+      "main": [
+        [
+          {
+            "node": "Send Error to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

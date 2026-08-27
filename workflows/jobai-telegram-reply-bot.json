@@ -1,0 +1,622 @@
+{
+  "name": "JobAI - Telegram Reply Bot",
+  "meta": {
+    "note": "Sanitized for public release. Search for YOUR_ to find every value you need to replace. Credentials must be recreated in your own n8n instance."
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Australia/Adelaide",
+    "errorWorkflow": "YOUR_ERROR_WORKFLOW_ID",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "updates": [
+          "message"
+        ],
+        "additionalFields": {}
+      },
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        -620,
+        0
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads a reply to the nightly digest and works out which command it is and\n// which job in that digest it points at. Everything downstream keys off this.\nconst update = $input.first().json || {};\nconst message = update.message || update.edited_message || {};\n\n// The bot token is all anyone needs to message this bot, so the chat id is the\n// only thing standing between a stranger and the resume in the prompt below.\n// Anything from another chat is dropped without a reply - answering at all\n// would confirm the bot is live.\nconst ALLOWED_CHAT_ID = \"YOUR_TELEGRAM_CHAT_ID\";\n\nif (String(message.chat?.id || \"\") !== String(ALLOWED_CHAT_ID)) {\n  return [];\n}\n\nconst text = String(message.text || \"\").trim();\n\nconst COMMANDS = {\n  skills:   \"which skills this job wants that the resume does not show\",\n  projects: \"portfolio projects that would close the gap for this job\",\n  resume:   \"how to rewrite the resume for this job\",\n  cover:    \"a cover letter for this job\",\n  prep:     \"interview prep for this job\",\n  company:  \"what the ad says about the company and the role\",\n  applied:  \"mark this job as applied in the sheet\"\n};\n\nconst helpMessage =\n  \"<b>Commands</b>\\n\\n\" +\n  Object.keys(COMMANDS).map(c => \"<code>\" + c + \" N</code> — \" + COMMANDS[c]).join(\"\\n\") +\n  \"\\n\\nN is the number in front of a job in tonight's digest, so \" +\n  \"<code>skills 3</code> asks about job 3.\";\n\n// Tolerates \"skills 3\", \"/skills 3\", \"Skills3\" and \"/skills@mybot 3\".\nconst match = text.match(/^\\/?([a-z]+)(?:@\\w+)?\\s*(\\d{1,3})?\\s*$/i);\nconst command = match ? match[1].toLowerCase() : \"\";\nconst rank = match && match[2] ? Number(match[2]) : null;\n\nconst isKnown = Object.prototype.hasOwnProperty.call(COMMANDS, command);\nconst isValid = isKnown && Number.isInteger(rank) && rank > 0;\n\nreturn [{\n  json: {\n    command,\n    rank,\n    isValid,\n    // A known command with no number is a likely typo, not a help request, so\n    // say what went wrong rather than dumping the whole command list twice.\n    helpMessage: isKnown && !isValid\n      ? \"<code>\" + command + \"</code> needs a job number, like <code>\" +\n        command + \" 3</code>.\"\n      : helpMessage,\n    chatId: String(message.chat?.id || \"\"),\n    rawText: text\n  }\n}];\n"
+      },
+      "name": "Parse Command",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "is-valid-command",
+              "leftValue": "={{ $json.isValid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Valid Command?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -180,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.helpMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "name": "Send Help",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        40,
+        200
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "options": {}
+      },
+      "name": "Read Sheet Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        40,
+        -120
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "name": "YOUR_GOOGLE_SHEETS_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Pulls the requested job out of the sheet. \"Job 3\" always means rank 3 of the\n// most recent run, which is the digest the reply is attached to - the matcher\n// writes rank in digest order, so the two line up by construction.\nconst command = $('Parse Command').first().json.command;\nconst rank = Number($('Parse Command').first().json.rank);\n\nconst rows = $input.all().map(i => i.json || {});\n\n// run_id is written as yyyy-LL-dd, so the newest run is the largest string.\n// Fall back to created_at where a row predates run_id or the column is blank.\nfunction stampOf(row) {\n  return String(row.run_id || row.created_at || \"\").slice(0, 10);\n}\n\nconst latestRun = rows.reduce((latest, row) => {\n  const stamp = stampOf(row);\n  return stamp > latest ? stamp : latest;\n}, \"\");\n\nconst job = rows.find(\n  row => stampOf(row) === latestRun && Number(row.rank) === rank\n);\n\nif (!job) {\n  const available = rows.filter(r => stampOf(r) === latestRun).length;\n  return [{\n    json: {\n      found: false,\n      command,\n      rank,\n      notFoundMessage:\n        \"No job \" + rank + \" in the latest run\" +\n        (latestRun ? \" (\" + latestRun + \")\" : \"\") + \". \" +\n        (available\n          ? \"That run has jobs 1 to \" + available + \".\"\n          : \"The sheet has no rows for it yet.\")\n    }\n  }];\n}\n\nreturn [{\n  json: {\n    found: true,\n    command,\n    rank,\n    latestRun,\n    job,\n    appliedMessage:\n      \"Marked applied - \" + (job.title || \"job \" + rank) +\n      (job.company ? \" at \" + job.company : \"\") + \".\"\n  }\n}];\n"
+      },
+      "name": "Resolve Job",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        260,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "is-job-found",
+              "leftValue": "={{ $json.found }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Job Found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        480,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.notFoundMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "name": "Send Not Found",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        700,
+        80
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "is-applied-command",
+              "leftValue": "={{ $json.command === \"applied\" }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Applied Command?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        700,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Only the columns that change. The sheet node is set to auto-map its input,\n// so anything extra here would be written back over the matcher's own values.\n// appendOrUpdate matches on id, so this updates the existing row in place.\nconst data = $input.first().json;\n\nreturn [{\n  json: {\n    id: data.job.id,\n    applied: \"yes\",\n    applied_at: $now.toISO()\n  }\n}];\n"
+      },
+      "name": "Build Applied Row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        -380
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "matchingColumns": [
+            "id"
+          ],
+          "schema": [],
+          "value": {}
+        },
+        "options": {
+          "handlingExtraData": "insertInNewColumn"
+        }
+      },
+      "name": "Mark Applied in Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        1140,
+        -380
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "name": "YOUR_GOOGLE_SHEETS_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $('Resolve Job').first().json.appliedMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true
+        }
+      },
+      "name": "Send Applied Confirmation",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1360,
+        -380
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.firecrawl.dev/v2/scrape",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  url: $json.job.url,\n  formats: [\"markdown\"],\n  onlyMainContent: true\n}) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "name": "Scrape Job Ad",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        920,
+        -120
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "name": "YOUR_FIRECRAWL_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "name": "resume",
+              "value": "YOUR_RESUME_TEXT_GOES_HERE. Paste the same resume you put in the daily matcher. It is sent with every question, so keep it to the parts an answer needs: summary, skills, experience, projects, education, certifications.",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "name": "Add Resume",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1140,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// The sheet only holds the truncated snippet the job board returned, which is\n// usually a paragraph. Firecrawl fetches the real ad, so the answer is written\n// against the whole thing. The scrape node continues on failure, so fall back\n// to the snippet rather than dropping the question.\n//\n// Add Resume passes the scrape through with includeOtherFields, so the resume\n// and the scraped ad arrive on the same item. $json is not available in a Code\n// node running once for all items, hence $input.first().\nconst scrape = $input.first().json || {};\nconst resolved = $('Resolve Job').first().json;\nconst job = resolved.job || {};\nconst command = resolved.command;\n\nconst scraped = String(\n  scrape.data?.markdown ||\n  scrape.data?.content ||\n  scrape.markdown ||\n  \"\"\n).trim();\n\nconst scrapeFailed = scraped.length < 200;\n\n// Firecrawl returns the whole page, nav and footer included. The ad itself is\n// near the top, and the prompt is cheaper the shorter this is.\nconst adText = scrapeFailed\n  ? [\n      String(job.summary || \"\"),\n      job.required_skills ? \"Listed requirements: \" + job.required_skills : \"\",\n      String(job.description || \"\")\n    ].filter(Boolean).join(\"\\n\\n\")\n  : scraped.slice(0, 12000);\n\nconst INSTRUCTIONS = {\n  skills:\n    \"List the skills this ad asks for that the resume does not evidence, most \" +\n    \"important first. For each one say in a sentence how to close it - a specific \" +\n    \"course, doc, or piece of practice, not 'gain experience'. Ignore anything the \" +\n    \"resume already covers under a different name and say so where that happens.\",\n  projects:\n    \"Suggest two or three portfolio projects that would close the biggest gaps \" +\n    \"between this resume and this ad. For each: what it is, which gap it closes, \" +\n    \"roughly how long it takes, and what the finished thing looks like on a resume \" +\n    \"line. Small and finishable beats ambitious.\",\n  resume:\n    \"Say exactly what to change in the resume for this ad. Quote the existing \" +\n    \"bullet, then give the rewrite. Add keywords the ad uses that the resume is \" +\n    \"missing but the experience already supports. Never invent experience, tools, \" +\n    \"employers, dates or numbers that are not already in the resume.\",\n  cover:\n    \"Write the cover letter. Under 250 words, plain language, no 'I am writing to \" +\n    \"express my interest', no adjectives about passion. Open with the single \" +\n    \"strongest match between this resume and this ad. Use only experience that is \" +\n    \"actually in the resume.\",\n  prep:\n    \"List the six questions this interview is most likely to open with, given the \" +\n    \"ad. Under each, name the specific thing in the resume the answer should be \" +\n    \"built from. Then add the one question this candidate should expect to struggle \" +\n    \"with, and how to handle it honestly.\",\n  company:\n    \"Summarise what this ad actually says about the company, the team and the day \" +\n    \"to day work, separately from the requirements. Flag anything vague, anything \" +\n    \"that reads like scope creep across two roles, and anything missing that you \" +\n    \"would want to ask about. If the ad says little, say so rather than padding.\"\n};\n\nconst systemPrompt =\n  \"You are helping a job seeker with one specific advertised role. Answer in \" +\n  \"plain text: no markdown, no headings, no bullet characters, no preamble and no \" +\n  \"sign-off. Be concrete and brief. Never invent experience, tools, qualifications, \" +\n  \"employers, dates, achievements or numbers that are not in the resume.\";\n\nconst userPrompt =\n  \"RESUME\\n\" + (scrape.resume || \"No resume provided\") + \"\\n\\n\" +\n  \"JOB\\n\" +\n  \"Title: \" + (job.title || \"\") + \"\\n\" +\n  \"Company: \" + (job.company || \"\") + \"\\n\" +\n  \"Location: \" + (job.displayLocation || job.location || \"\") + \"\\n\" +\n  \"Match score already given: \" + (job.match_score || \"\") + \"/100, \" +\n  (job.decision || \"\") + \"\\n\" +\n  \"Track: \" + (job.track === \"ai\" ? \"AI - a deliberate career change from \" +\n    \"analytics, so judge how reachable this is, not today's match\" : \"analyst\") + \"\\n\\n\" +\n  \"AD\" + (scrapeFailed ? \" (short version - the full ad could not be fetched)\" : \"\") +\n  \"\\n\" + adText + \"\\n\\n\" +\n  \"TASK\\n\" + INSTRUCTIONS[command];\n\nreturn [{\n  json: {\n    systemPrompt,\n    userPrompt,\n    scrapeFailed,\n    header: String(resolved.rank) + \" · \" + (job.title || \"\") +\n      (job.company ? \" · \" + job.company : \"\")\n  }\n}];\n"
+      },
+      "name": "Build Question Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1360,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.deepseek.com/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "deepSeekApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: \"deepseek-v4-flash\",\n  messages: [\n    { role: \"system\", content: $json.systemPrompt },\n    { role: \"user\", content: $json.userPrompt }\n  ],\n  temperature: 0.3,\n  stream: false\n}) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Ask DeepSeek",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        1580,
+        -120
+      ],
+      "credentials": {
+        "deepSeekApi": {
+          "name": "YOUR_DEEPSEEK_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// One item per Telegram message. The node downstream runs once per item, so a\n// long answer arrives as a few messages in order instead of being cut off at\n// Telegram's 4096 character limit.\nconst LIMIT = 3500;\n\nconst item = $input.first().json || {};\nconst context = $('Build Question Prompt').first().json || {};\nconst command = $('Resolve Job').first().json.command;\n\n// Telegram HTML parse mode rejects unescaped &, < and >.\nfunction esc(text) {\n  return String(text === null || text === undefined ? \"\" : text)\n    .replace(/&/g, \"&amp;\")\n    .replace(/</g, \"&lt;\")\n    .replace(/>/g, \"&gt;\");\n}\n\nconst answer = String(\n  item.choices?.[0]?.message?.content ||\n  item.content?.[0]?.text ||\n  \"\"\n).trim();\n\nif (!answer) {\n  const reason = item.error\n    ? (typeof item.error === \"string\" ? item.error : JSON.stringify(item.error))\n    : \"empty response\";\n  return [{\n    json: {\n      telegramMessage:\n        \"Could not answer <code>\" + esc(command) + \"</code> for job \" +\n        esc($('Resolve Job').first().json.rank) + \".\\n\" +\n        esc(String(reason).slice(0, 300))\n    }\n  }];\n}\n\nlet head =\n  \"<b>\" + esc(command) + \" · \" + esc(context.header || \"\") + \"</b>\";\n\nif (context.scrapeFailed) {\n  head += \"\\n<i>Answered from the job board snippet - the full ad would not load.</i>\";\n}\n\nconst body = esc(answer);\n\n// Split on blank lines so a paragraph is never cut in half.\nconst chunks = [];\nlet current = head + \"\\n\\n\";\n\nfor (const para of body.split(/\\n{2,}/)) {\n  const piece = para.trim();\n  if (!piece) continue;\n\n  if (current.length + piece.length + 2 > LIMIT && current.trim()) {\n    chunks.push(current.trim());\n    current = \"\";\n  }\n\n  // A single paragraph longer than the limit still has to be broken somewhere.\n  if (piece.length > LIMIT) {\n    for (let i = 0; i < piece.length; i += LIMIT) {\n      chunks.push(piece.slice(i, i + LIMIT));\n    }\n    continue;\n  }\n\n  current += piece + \"\\n\\n\";\n}\n\nif (current.trim()) chunks.push(current.trim());\n\nreturn chunks.map(chunk => ({ json: { telegramMessage: chunk } }));\n"
+      },
+      "name": "Format Answer",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        -120
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "name": "Send Answer",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2020,
+        -120
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Parse Command",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Command": {
+      "main": [
+        [
+          {
+            "node": "Valid Command?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Command?": {
+      "main": [
+        [
+          {
+            "node": "Read Sheet Rows",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Help",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "Resolve Job",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Resolve Job": {
+      "main": [
+        [
+          {
+            "node": "Job Found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Job Found?": {
+      "main": [
+        [
+          {
+            "node": "Applied Command?",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Not Found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Applied Command?": {
+      "main": [
+        [
+          {
+            "node": "Build Applied Row",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Scrape Job Ad",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Applied Row": {
+      "main": [
+        [
+          {
+            "node": "Mark Applied in Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark Applied in Sheet": {
+      "main": [
+        [
+          {
+            "node": "Send Applied Confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Scrape Job Ad": {
+      "main": [
+        [
+          {
+            "node": "Add Resume",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Add Resume": {
+      "main": [
+        [
+          {
+            "node": "Build Question Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Question Prompt": {
+      "main": [
+        [
+          {
+            "node": "Ask DeepSeek",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ask DeepSeek": {
+      "main": [
+        [
+          {
+            "node": "Format Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Answer": {
+      "main": [
+        [
+          {
+            "node": "Send Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

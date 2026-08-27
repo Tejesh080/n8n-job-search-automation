@@ -1,0 +1,365 @@
+{
+  "name": "JobAI - Daily Job Matcher",
+  "meta": {
+    "note": "Sanitized for public release. Search for YOUR_ to find every value you need to replace. Credentials must be recreated in your own n8n instance."
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Australia/Adelaide",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 21,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [-256, 864],
+      "name": "Schedule Trigger",
+      "retryOnFail": true,
+      "notes": "9pm local. Avoids DeepSeek peak hours (01:00-04:00 and 06:00-10:00 UTC, weekdays)."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Two tracks run every day: one analyst query and one AI/ML query.\n// Each track rotates through its own list so the pipeline isn't locked\n// to a single search term.\nconst analystQueries = [\n  \"business analyst\",\n  \"project coordinator\",\n  \"data analyst\",\n  \"PMO analyst\",\n  \"systems analyst\",\n  \"reporting analyst\"\n];\n\nconst aiQueries = [\n  \"ai engineer\",\n  \"machine learning engineer\",\n  \"artificial intelligence engineer\",\n  \"data scientist\",\n  \"mlops engineer\",\n  \"ai developer\"\n];\n\nconst day = $now.ordinal - 1;\n\nconst analystQuery = analystQueries[day % analystQueries.length];\nconst aiQuery = aiQueries[day % aiQueries.length];\n\n// Each query runs twice: once pinned to the local city, once nationally.\n// Without the local pass, \"ai engineer\" sorted by date comes back almost\n// entirely from the big cities, and the location score bonus downstream\n// can only rank what the API actually returned.\n// Four items out means the Adzuna and Jooble HTTP nodes each fire four\n// times; the normalizers read every response.\nreturn [\n  { json: { query: analystQuery, track: \"analyst\", where: \"Adelaide\" } },\n  { json: { query: analystQuery, track: \"analyst\", where: \"\" } },\n  { json: { query: aiQuery, track: \"ai\", where: \"Adelaide\" } },\n  { json: { query: aiQuery, track: \"ai\", where: \"\" } }\n];"
+      },
+      "name": "Pick Search Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-32, 768]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "options": {}
+      },
+      "name": "Read Existing Sheet Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [-32, 960],
+      "executeOnce": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "name": "YOUR_GOOGLE_SHEETS_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "url": "https://api.adzuna.com/v1/api/jobs/au/search/1",
+        "sendQuery": true,
+        "specifyQuery": "json",
+        "jsonQuery": "={{ JSON.stringify(Object.assign({ app_id: \"YOUR_ADZUNA_APP_ID\", app_key: \"YOUR_ADZUNA_APP_KEY\", what: $('Pick Search Query').item.json.query, results_per_page: 50, sort_by: \"date\", max_days_old: 7 }, $('Pick Search Query').item.json.where ? { where: $('Pick Search Query').item.json.where, distance: 50 } : {})) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "name": "Adzuna HTTP Request",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [192, 576],
+      "retryOnFail": true,
+      "waitBetweenTries": 5000,
+      "maxTries": 3,
+      "notes": "Change /au/ to your own country code. Runs once per item from Pick Search Query."
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://jooble.org/api/YOUR_JOOBLE_API_KEY",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ keywords: $('Pick Search Query').item.json.query, location: $('Pick Search Query').item.json.where || \"Australia\" }) }}",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "name": "Jooble HTTP Request",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [192, 960],
+      "notes": "Jooble puts the API key in the URL path."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Adzuna's raw response into the common job shape.\n// Pick Search Query emits one item per query/scope combination, so this\n// node receives several API responses - iterate all of them.\nconst out = [];\n\nfor (const item of $input.all()) {\n  const jobs = item.json.results || [];\n\n  for (const job of jobs) {\n    out.push({\n      json: {\n        // Source-prefixed so an Adzuna id can never collide with a Jooble\n        // id in the sheet, which matches rows on this field.\n        id: job.id ? \"adzuna-\" + String(job.id) : \"\",\n        title: job.title || \"\",\n        company: job.company?.display_name || \"\",\n        locationText: job.location?.display_name || \"\",\n        salaryMin: job.salary_min ?? null,\n        salaryMax: job.salary_max ?? null,\n        salaryText: \"\",\n        created: job.created || \"\",\n        description: job.description || \"\",\n        url: job.redirect_url || \"\",\n        source: \"adzuna\"\n      }\n    });\n  }\n}\n\nreturn out;"
+      },
+      "name": "Normalize Adzuna",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [416, 576]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize Jooble's response into the common job shape.\n// Jooble gives no numeric salary, only free text -> passed through as salaryText\n// so the LLM prompt (which already reads $json.salaryText) can use it.\n// One response per query/scope combination, so iterate all input items.\nconst out = [];\n\nfor (const item of $input.all()) {\n  const jobs = item.json.jobs || [];\n\n  for (const job of jobs) {\n    out.push({\n      json: {\n        // Source-prefixed so a Jooble id can never collide with an Adzuna\n        // id in the sheet, which matches rows on this field.\n        id: job.id ? \"jooble-\" + String(job.id) : \"\",\n        title: job.title || \"\",\n        company: job.company || \"\",\n        locationText: job.location || \"\",\n        salaryMin: null,\n        salaryMax: null,\n        salaryText: job.salary || \"\",\n        created: job.updated || \"\",\n        description: job.snippet || \"\",\n        url: job.link || \"\",\n        source: \"jooble\"\n      }\n    });\n  }\n}\n\nreturn out;"
+      },
+      "name": "Normalize Jooble",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [416, 960]
+    },
+    {
+      "parameters": {
+        "numberInputs": 2
+      },
+      "name": "Merge Sources",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [640, 656]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Cross-source dedupe: ids don't line up between Adzuna and Jooble,\n// so key on normalized company + title + city instead.\nconst items = $input.all();\n\nfunction norm(s) {\n  return String(s || \"\")\n    .toLowerCase()\n    .replace(/[^a-z0-9]+/g, \" \")\n    .trim();\n}\n\nfunction cityOf(locationText) {\n  return norm(String(locationText || \"\").split(\",\")[0]);\n}\n\nconst seen = new Set();\nconst deduped = [];\n\nfor (const item of items) {\n  const job = item.json;\n  const key = norm(job.company) + \"|\" + norm(job.title) + \"|\" + cityOf(job.locationText);\n  if (seen.has(key)) continue;\n  seen.add(key);\n  deduped.push(item);\n}\n\nreturn deduped;"
+      },
+      "name": "Dedupe Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [864, 672]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all();\n\n// Only the last 90 days of sheet history is used to build the dedupe set.\n// Adzuna is queried with max_days_old: 7, so an ad older than that only\n// reappears if it was reposted - which is worth surfacing again anyway.\n// Keeps the set bounded as the sheet grows.\nconst DEDUPE_WINDOW_DAYS = 90;\nconst cutoffMs = Date.now() - DEDUPE_WINDOW_DAYS * 24 * 60 * 60 * 1000;\n\nfunction norm(s) {\n  return String(s || \"\").toLowerCase().replace(/[^a-z0-9]+/g, \" \").trim();\n}\nfunction cityOf(text) {\n  return norm(String(text || \"\").split(\",\")[0]);\n}\n\n// Rows with no readable timestamp are kept in the set rather than dropped,\n// so a parsing problem can't cause a flood of duplicate notifications.\nfunction isRecent(row) {\n  const stamp = String(row.created_at || row.run_id || \"\").trim();\n  if (!stamp) return true;\n  const parsed = Date.parse(stamp);\n  if (!isFinite(parsed)) return true;\n  return parsed >= cutoffMs;\n}\n\nlet sheetRows = [];\ntry {\n  sheetRows = $('Read Existing Sheet Rows').all().map(i => i.json);\n} catch (e) {\n  sheetRows = [];\n}\n\nconst seenKeys = new Set(\n  sheetRows.filter(isRecent).map(row => {\n    const city = cityOf(row.displayLocation || row.location);\n    return norm(row.company) + \"|\" + norm(row.title) + \"|\" + city;\n  })\n);\n\n// Jobs already logged in a previous run are dropped here so we don't\n// re-spend an LLM call or re-notify about something already seen.\nreturn items.filter(item => {\n  const job = item.json;\n  const key = norm(job.company) + \"|\" + norm(job.title) + \"|\" + cityOf(job.locationText);\n  return !seenKeys.has(key);\n});"
+      },
+      "name": "Filter Already Seen",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1088, 672]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Filters unwanted roles, scores relevant jobs, works on the deduped\n// multi-source list (Adzuna + Jooble). Two tracks are kept: analyst and AI.\n// Total stays at 25/day so the LLM spend is capped, but each track gets a\n// reserved quota so one can't crowd the other out.\n\nconst items = $input.all().map(i => i.json);\n\nconst blockedWords = [\n  \"senior\", \"lead\", \"principal\", \"manager\", \"director\", \"head of\",\n  \"architect\", \"servicenow\", \"sap\", \"cyber\", \"security\", \"tspv\", \"nv1\", \"nv2\"\n];\n\n// Topical keywords. A job must hit one of these lists to survive.\nconst analystWords = [\n  \"business analyst\", \"data analyst\", \"process analyst\", \"operations analyst\",\n  \"pmo analyst\", \"project coordinator\", \"business support analyst\",\n  \"reporting analyst\", \"finance analyst\", \"systems analyst\"\n];\n\nconst aiWords = [\n  \"ai engineer\", \"ai developer\", \"ai analyst\", \"ai solutions\", \"ai automation\",\n  \"machine learning\", \"machine learning engineer\", \"ml engineer\",\n  \"artificial intelligence\", \"data scientist\", \"mlops\", \"generative ai\",\n  \"genai\", \"llm\", \"nlp\", \"deep learning\", \"computer vision\", \"prompt engineer\"\n];\n\n// Seniority signals - a bonus, not a reason to keep a job on their own.\nconst seniorityWords = [\"graduate\", \"junior\", \"entry\", \"early careers\"];\n\nfunction escapeRegex(str) {\n  return str.replace(/[.*+?^${}()|[\\]\\\\]/g, \"\\\\$&\");\n}\n\nfunction countMatches(text, words) {\n  const lower = (text || \"\").toLowerCase();\n  return words.reduce((count, word) => {\n    const pattern = new RegExp(`\\\\b${escapeRegex(word.toLowerCase())}(?:s|es)?\\\\b`, \"i\");\n    return pattern.test(lower) ? count + 1 : count;\n  }, 0);\n}\n\nconst scored = items\n  .map(job => {\n    const title = job.title || \"\";\n    const description = job.description || \"\";\n    const combined = `${title} ${description} ${job.locationText || \"\"}`;\n\n    if (countMatches(title, blockedWords) > 0) return null;\n\n    const analystTitle = countMatches(title, analystWords);\n    const analystDesc = countMatches(description, analystWords);\n    const aiTitle = countMatches(title, aiWords);\n    const aiDesc = countMatches(description, aiWords);\n\n    const titleHits = analystTitle + aiTitle;\n    const descHits = analystDesc + aiDesc;\n\n    if (titleHits === 0 && descHits === 0) return null;\n\n    // Title matches weigh more when deciding which track a job belongs to.\n    const analystWeight = analystTitle * 3 + analystDesc;\n    const aiWeight = aiTitle * 3 + aiDesc;\n    const track = aiWeight > analystWeight ? \"ai\" : \"analyst\";\n\n    let score = titleHits * 3 + descHits;\n\n    if (/adelaide|south australia/i.test(combined)) score += 3;\n    if (countMatches(title, seniorityWords) > 0) score += 3;\n    if (/business analyst|data analyst|process analyst|pmo analyst/i.test(title)) score += 3;\n    if (/\\b(ai|ml|machine learning|artificial intelligence|data scien)/i.test(title)) score += 3;\n\n    return { job, score, track };\n  })\n  .filter(Boolean)\n  .sort((a, b) => b.score - a.score);\n\nconst LIMIT = 25;\nconst ANALYST_CAP = 13;\nconst AI_CAP = 12;\n\nconst selected = [\n  ...scored.filter(s => s.track === \"analyst\").slice(0, ANALYST_CAP),\n  ...scored.filter(s => s.track === \"ai\").slice(0, AI_CAP)\n];\n\n// If one track came up short, backfill the spare slots from the other.\nif (selected.length < LIMIT) {\n  const used = new Set(selected);\n  for (const entry of scored) {\n    if (selected.length >= LIMIT) break;\n    if (used.has(entry)) continue;\n    selected.push(entry);\n    used.add(entry);\n  }\n}\n\nselected.sort((a, b) => b.score - a.score);\n\nreturn selected.slice(0, LIMIT).map(({ job, track }) => {\n  const locationText = job.locationText || \"\";\n  const isAdelaide = /adelaide/i.test(locationText);\n  const city = (locationText.split(\",\")[0] || \"Australia\").trim();\n  const displayLocation = isAdelaide ? locationText : city;\n\n  return {\n    json: {\n      id: job.id || \"\",\n      title: job.title || \"\",\n      company: job.company || \"\",\n      location: locationText,\n      city,\n      displayLocation,\n      isAdelaide,\n      track,\n      salaryMin: job.salaryMin ?? null,\n      salaryMax: job.salaryMax ?? null,\n      salaryText: job.salaryText || \"\",\n      created: job.created || \"\",\n      description: job.description || \"\",\n      url: job.url || \"\",\n      source: job.source || \"\"\n    }\n  };\n});"
+      },
+      "name": "Score & Filter Jobs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1312, 672]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "name": "resume",
+              "value": "YOUR_RESUME_TEXT_GOES_HERE. Paste your resume as plain text. Keep it to the parts a matcher needs: summary, skills, experience, projects, education, certifications. The whole thing is sent with every job, so shorter means cheaper.",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "name": "Add Resume",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1536, 672]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.deepseek.com/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "deepSeekApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: \"deepseek-v4-flash\",\n  messages: [\n    {\n      role: \"system\",\n      content: \"You are an ATS resume reviewer and job matching assistant. Return only valid JSON. Do not include markdown, explanations, reasoning, or extra text.\"\n    },\n    {\n      role: \"user\",\n      content:\n        \"Analyze this job against the candidate resume.\\n\\n\" +\n        \"Candidate Resume:\\n\" +\n        ($json.resume || \"No resume provided\") + \"\\n\\n\" +\n        \"Job:\\n\" +\n        \"Title: \" + ($json.title || \"\") + \"\\n\" +\n        \"Company: \" + ($json.company || \"\") + \"\\n\" +\n        \"Location: \" + ($json.location || \"\") + \"\\n\" +\n        \"Salary Text: \" + ($json.salaryText || \"\") + \"\\n\" +\n        \"Description: \" + ($json.description || \"\") + \"\\n\" +\n        \"URL: \" + ($json.url || \"\") + \"\\n\\n\" +\n        \"Return ONLY this JSON object:\\n\\n\" +\n        \"{\\n\" +\n        \"  \\\"match_score\\\": 0,\\n\" +\n        \"  \\\"decision\\\": \\\"Apply | Maybe | Skip\\\",\\n\" +\n        \"  \\\"summary\\\": \\\"\\\",\\n\" +\n        \"  \\\"required_skills\\\": [],\\n\" +\n        \"  \\\"missing_skills\\\": [],\\n\" +\n        \"  \\\"resume_improvements\\\": [],\\n\" +\n        \"  \\\"salary_detected\\\": \\\"\\\",\\n\" +\n        \"  \\\"fit_risks\\\": []\\n\" +\n        \"}\\n\\n\" +\n        \"Rules:\\n\" +\n        \"- match_score must be a number from 0 to 100.\\n\" +\n        \"- decision must be exactly one of: Apply, Maybe, Skip.\\n\" +\n        \"- required_skills must come from the job description.\\n\" +\n        \"- missing_skills must compare the job description against the candidate resume.\\n\" +\n        \"- resume_improvements must suggest realistic resume edits only.\\n\" +\n        \"- salary_detected should extract salary from salary text or job description if present.\\n\" +\n        \"- fit_risks should list problems like seniority mismatch, location mismatch, visa issue, or missing required experience.\\n\" +\n        \"- Do not invent experience, tools, degrees, certifications, employers, achievements, metrics, or dates.\\n\" +\n        ($json.track === \"ai\"\n          ? \"\\nThis is an AI/ML track role. The candidate is deliberately moving into AI from a business analytics and data background, so judge reachability, not current-day match.\\n\" +\n            \"- Do not score low or decide Skip purely because the resume lacks direct AI job titles.\\n\" +\n            \"- match_score must reflect transition fit: how reachable this role is on the strength of the existing Python, SQL, data pipeline and analytics experience plus three to six months of focused upskilling.\\n\" +\n            \"- missing_skills must read as an ordered learning path, most important first, naming specific tools or concepts rather than generic advice.\\n\" +\n            \"- Use Skip only where the role demands a qualification or a number of years of hands-on experience that cannot realistically be reached in six months.\\n\" +\n            \"- Use Maybe where the gap is real but closable, and Apply where the resume already covers most of the requirements.\\n\"\n          : \"- If the candidate is a weak fit, use a low match_score and decision \\\"Skip\\\".\\n\" +\n            \"- If the candidate is a partial fit, use decision \\\"Maybe\\\".\\n\" +\n            \"- If the candidate is a strong fit, use decision \\\"Apply\\\".\")\n    }\n  ],\n  temperature: 0.2,\n  stream: false,\n  response_format: {\n    type: \"json_object\"\n  }\n}) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Analyze Job - DeepSeek",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [1760, 672],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "credentials": {
+        "deepSeekApi": {
+          "name": "YOUR_DEEPSEEK_CREDENTIAL"
+        }
+      },
+      "notes": "onError is continueRegularOutput so one bad response does not kill the whole run. The next node turns failures into a Skip row."
+    },
+    {
+      "parameters": {
+        "jsCode": "const aiItems = $input.all();\n\nfunction cleanJsonText(text) {\n  let cleaned = String(text || \"\").trim();\n\n  cleaned = cleaned\n    .replace(/^```json\\s*/i, \"\")\n    .replace(/^```\\s*/i, \"\")\n    .replace(/```$/i, \"\")\n    .trim();\n\n  return cleaned;\n}\n\n// Google Sheets cannot take arrays or objects. Flatten everything to text.\nfunction toCell(value) {\n  if (value === null || value === undefined) return \"\";\n\n  if (Array.isArray(value)) {\n    return value\n      .map(v => (v && typeof v === \"object\" ? JSON.stringify(v) : String(v)))\n      .map(v => v.trim())\n      .filter(v => v.length > 0)\n      .join(\"; \");\n  }\n\n  if (typeof value === \"object\") return JSON.stringify(value);\n\n  return String(value);\n}\n\n// Pair AI output back to the source job by n8n item lineage, not array index.\nfunction getJob(index) {\n  try {\n    const matched = $('Add Resume').itemMatching(index);\n    if (matched && matched.json) return matched.json;\n  } catch (error) {\n    // itemMatching unavailable for this item, fall back below\n  }\n\n  const fallback = $('Add Resume').all()[index];\n  return (fallback && fallback.json) || {};\n}\n\nconst runId = $now.toFormat('yyyy-LL-dd');\nconst nowIso = $now.toISO();\n\nconst rows = aiItems.map((item, index) => {\n  const job = getJob(index);\n\n  const upstreamError = item.json.error\n    ? (typeof item.json.error === \"string\"\n        ? item.json.error\n        : JSON.stringify(item.json.error))\n    : \"\";\n\n  const rawContent =\n    item.json.choices?.[0]?.message?.content ||\n    item.json.content?.[0]?.text ||\n    \"{}\";\n\n  const content = cleanJsonText(rawContent);\n\n  let analysis;\n\n  try {\n    analysis = JSON.parse(content);\n  } catch (error) {\n    analysis = {\n      match_score: 0,\n      decision: \"Skip\",\n      summary: \"Unparseable AI response: \" + String(rawContent).slice(0, 400),\n      required_skills: [],\n      missing_skills: [],\n      resume_improvements: [],\n      salary_detected: \"\",\n      fit_risks: []\n    };\n  }\n\n  if (upstreamError) {\n    analysis.match_score = 0;\n    analysis.decision = \"Skip\";\n    analysis.summary = \"AI call failed: \" + upstreamError.slice(0, 400);\n  }\n\n  return {\n    id: toCell(job.id),\n    title: toCell(job.title),\n    company: toCell(job.company),\n    location: toCell(job.location),\n    displayLocation: toCell(job.displayLocation),\n    isAdelaide: job.isAdelaide === true,\n    track: toCell(job.track) || \"analyst\",\n    url: toCell(job.url),\n    source: toCell(job.source),\n\n    salaryMin: job.salaryMin ?? \"\",\n    salaryMax: job.salaryMax ?? \"\",\n    salary_detected: toCell(analysis.salary_detected),\n\n    match_score: Number(analysis.match_score) || 0,\n    decision: toCell(analysis.decision) || \"Maybe\",\n    summary: toCell(analysis.summary),\n\n    required_skills: toCell(analysis.required_skills),\n    missing_skills: toCell(analysis.missing_skills),\n    resume_improvements: toCell(analysis.resume_improvements),\n    fit_risks: toCell(analysis.fit_risks),\n\n    job_created: toCell(job.created),\n    created_at: nowIso\n  };\n});\n\n// Local roles first, then by score. Rank is what the Telegram bot uses to\n// resolve \"job 2\", so it must match the digest order exactly.\nrows.sort((a, b) => {\n  if (a.isAdelaide !== b.isAdelaide) return a.isAdelaide ? -1 : 1;\n  return (b.match_score || 0) - (a.match_score || 0);\n});\n\nreturn rows.map((row, i) => ({\n  json: { ...row, rank: i + 1, run_id: runId }\n}));"
+      },
+      "name": "Extract AI Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1984, 672]
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "matchingColumns": ["id"],
+          "schema": [],
+          "value": {}
+        },
+        "options": {
+          "handlingExtraData": "insertInNewColumn"
+        }
+      },
+      "name": "Append row in sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [2208, 672],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "name": "YOUR_GOOGLE_SHEETS_CREDENTIAL"
+        }
+      },
+      "notes": "autoMapInputData builds the columns on first run, so an empty sheet is fine."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reserves digest slots for the AI track. Without this the top 10 is taken\n// purely by rank, and because the stored resume is analytics-oriented the AI\n// roles score lower and never reach Telegram even though they land in the sheet.\n// Ranks are left untouched so \"skills N\" in the reply bot still resolves.\nconst TOTAL = 10;\nconst AI_SLOTS = 4;\n\nfunction rankOf(item) {\n  return Number(item.json.rank) || 99;\n}\n\nfunction isAi(item) {\n  return String(item.json.track || \"\").toLowerCase() === \"ai\";\n}\n\nconst byRank = [...$input.all()].sort((a, b) => rankOf(a) - rankOf(b));\n\nconst picked = [\n  ...byRank.filter(i => !isAi(i)).slice(0, TOTAL - AI_SLOTS),\n  ...byRank.filter(isAi).slice(0, AI_SLOTS)\n];\n\n// If either track came up short, backfill the spare slots from the other.\nif (picked.length < TOTAL) {\n  const used = new Set(picked);\n  for (const item of byRank) {\n    if (picked.length >= TOTAL) break;\n    if (used.has(item)) continue;\n    picked.push(item);\n    used.add(item);\n  }\n}\n\npicked.sort((a, b) => rankOf(a) - rankOf(b));\n\nreturn picked.slice(0, TOTAL);"
+      },
+      "name": "Digest Top 10",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2208, 864]
+    },
+    {
+      "parameters": {
+        "jsCode": "const items = $input.all().map(i => i.json || {});\n\n// Telegram HTML parse mode rejects unescaped &, < and >\nfunction esc(text) {\n  return String(text === null || text === undefined ? \"\" : text)\n    .replace(/&/g, \"&amp;\")\n    .replace(/</g, \"&lt;\")\n    .replace(/>/g, \"&gt;\");\n}\n\nfunction fmtMoney(n) {\n  n = Number(n);\n  if (!isFinite(n) || n <= 0) return \"\";\n  if (n >= 1000) return \"$\" + Math.round(n / 1000) + \"k\";\n  return \"$\" + Math.round(n);\n}\n\nfunction salaryLine(job) {\n  const min = Number(job.salaryMin);\n  const max = Number(job.salaryMax);\n\n  if (isFinite(min) && min > 1000 && isFinite(max) && max > 1000) {\n    return min === max ? fmtMoney(min) : fmtMoney(min) + \"\\u2013\" + fmtMoney(max);\n  }\n\n  const detected = String(job.salary_detected || \"\").trim();\n  if (/\\$\\s?\\d{2,3}(,\\d{3})+/.test(detected) || /\\$\\s?\\d+\\s*(-|\\u2013|to)\\s*\\$?\\d+\\s*(per day|\\/day|per hour|\\/hr|p\\.?h\\.?)/i.test(detected)) {\n    return detected.slice(0, 40);\n  }\n\n  return \"\";\n}\n\nfunction gaps(job) {\n  const parts = String(job.missing_skills || \"\")\n    .split(\";\")\n    .map(s => s.trim())\n    .filter(Boolean)\n    .slice(0, 3)\n    .map(s => {\n      s = s.replace(/\\s*\\([^)]*\\)\\s*/g, \" \").replace(/\\s+/g, \" \").trim();\n      if (/^[A-Z][a-z]/.test(s)) s = s.charAt(0).toLowerCase() + s.slice(1);\n      const words = s.split(\" \");\n      if (words.length > 8) s = words.slice(0, 8).join(\" \") + \"\\u2026\";\n      return s;\n    });\n  return parts.join(\", \");\n}\n\n// Short label so each entry shows which track it came from.\nfunction trackTag(job) {\n  return String(job.track || \"\").toLowerCase() === \"ai\" ? \"AI\" : \"BA\";\n}\n\n// Source health check: flag any source that came back empty so a broken\n// key/quota/schema doesn't fail silently.\nfunction sourceCount(nodeName) {\n  try {\n    return $(nodeName).all().length;\n  } catch (e) {\n    return -1;\n  }\n}\n\nconst sourceCounts = {\n  Adzuna: sourceCount(\"Normalize Adzuna\"),\n  Jooble: sourceCount(\"Normalize Jooble\")\n};\n\nconst deadSources = Object.entries(sourceCounts)\n  .filter(([, count]) => count === 0)\n  .map(([name]) => name);\n\nconst jobs = [...items].sort((a, b) => (a.rank || 99) - (b.rank || 99));\nconst adelaideCount = jobs.filter(j => j.isAdelaide === true || j.isAdelaide === \"true\").length;\nconst aiCount = jobs.filter(j => trackTag(j) === \"AI\").length;\n\nconst dateLabel = $now.toFormat(\"d LLL\");\n\nlet message = \"\";\n\nif (deadSources.length > 0) {\n  message += \"\\u26a0\\ufe0f 0 results from: \" + deadSources.join(\", \") + \" \\u2014 check key/quota\\n\\n\";\n}\n\nif (jobs.length === 0) {\n  message += \"<b>JobAI</b> \\u00b7 \" + dateLabel + \"\\n\\nNo new matching jobs today (or all seen before).\";\n  return [{ json: { telegramMessage: message } }];\n}\n\nmessage +=\n  \"<b>JobAI</b> \\u00b7 \" + dateLabel + \" \\u00b7 \" + jobs.length + \" jobs \\u00b7 \" +\n  adelaideCount + \" local \\u00b7 \" + aiCount + \" AI\\n\";\n\nfor (const job of jobs) {\n  const adl = (job.isAdelaide === true || job.isAdelaide === \"true\");\n\n  const lines = [\n    \"\",\n    \"<b>\" + job.rank + \" \\u00b7 \" + (Number(job.match_score) || 0) + \" \\u00b7 \" + esc(job.decision) + \" \\u00b7 \" + trackTag(job) + \"</b>\",\n    \"<b>\" + esc(job.title) + \"</b>\",\n    esc(job.company) + \" | \" + esc(job.displayLocation || job.location) + (adl ? \" \\u2605\" : \"\")\n  ];\n\n  const salary = salaryLine(job);\n  if (salary) lines.push(esc(salary));\n\n  const g = gaps(job);\n  if (g) lines.push(\"Gaps: \" + esc(g));\n\n  if (job.url) lines.push('\\u203a <a href=\"' + esc(job.url) + '\">View job</a>');\n\n  const block = lines.join(\"\\n\") + \"\\n\";\n\n  if (message.length + block.length > 3800) {\n    message += \"\\n(list truncated)\";\n    break;\n  }\n\n  message += block;\n}\n\nmessage += \"\\nReply: <code>skills N</code> \\u00b7 <code>projects N</code> \\u00b7 <code>resume N</code> \\u00b7 <code>applied N</code>\";\n\nreturn [{ json: { telegramMessage: message } }];"
+      },
+      "name": "Prepare Telegram Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [2432, 864],
+      "notes": "Telegram caps messages at 4096 chars, so the loop stops at 3800 and says so."
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{$json.telegramMessage}}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "name": "Send a text message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [2656, 864],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          { "node": "Pick Search Query", "type": "main", "index": 0 },
+          { "node": "Read Existing Sheet Rows", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Pick Search Query": {
+      "main": [
+        [
+          { "node": "Adzuna HTTP Request", "type": "main", "index": 0 },
+          { "node": "Jooble HTTP Request", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Adzuna HTTP Request": {
+      "main": [[{ "node": "Normalize Adzuna", "type": "main", "index": 0 }]]
+    },
+    "Jooble HTTP Request": {
+      "main": [[{ "node": "Normalize Jooble", "type": "main", "index": 0 }]]
+    },
+    "Normalize Adzuna": {
+      "main": [[{ "node": "Merge Sources", "type": "main", "index": 0 }]]
+    },
+    "Normalize Jooble": {
+      "main": [[{ "node": "Merge Sources", "type": "main", "index": 1 }]]
+    },
+    "Merge Sources": {
+      "main": [[{ "node": "Dedupe Jobs", "type": "main", "index": 0 }]]
+    },
+    "Dedupe Jobs": {
+      "main": [[{ "node": "Filter Already Seen", "type": "main", "index": 0 }]]
+    },
+    "Filter Already Seen": {
+      "main": [[{ "node": "Score & Filter Jobs", "type": "main", "index": 0 }]]
+    },
+    "Score & Filter Jobs": {
+      "main": [[{ "node": "Add Resume", "type": "main", "index": 0 }]]
+    },
+    "Add Resume": {
+      "main": [[{ "node": "Analyze Job - DeepSeek", "type": "main", "index": 0 }]]
+    },
+    "Analyze Job - DeepSeek": {
+      "main": [[{ "node": "Extract AI Result", "type": "main", "index": 0 }]]
+    },
+    "Extract AI Result": {
+      "main": [
+        [
+          { "node": "Append row in sheet", "type": "main", "index": 0 },
+          { "node": "Digest Top 10", "type": "main", "index": 0 }
+        ]
+      ]
+    },
+    "Digest Top 10": {
+      "main": [[{ "node": "Prepare Telegram Message", "type": "main", "index": 0 }]]
+    },
+    "Prepare Telegram Message": {
+      "main": [[{ "node": "Send a text message", "type": "main", "index": 0 }]]
+    }
+  }
+}

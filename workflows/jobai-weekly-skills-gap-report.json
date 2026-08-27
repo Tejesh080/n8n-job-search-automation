@@ -1,0 +1,327 @@
+{
+  "name": "JobAI - Weekly Skills Gap Report",
+  "meta": {
+    "note": "Sanitized for public release. Search for YOUR_ to find every value you need to replace. Credentials must be recreated in your own n8n instance."
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Australia/Adelaide",
+    "errorWorkflow": "YOUR_ERROR_WORKFLOW_ID",
+    "saveExecutionProgress": true,
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 8,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [
+        -400,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_GOOGLE_SHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "list",
+          "value": "gid=0"
+        },
+        "options": {}
+      },
+      "name": "Read Sheet Rows",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        -180,
+        0
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "name": "YOUR_GOOGLE_SHEETS_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Counts how often each skill shows up in the missing_skills column over the\n// last 30 days, split by track. The analyst tally says what the local market\n// keeps asking for; the AI tally is closer to a study plan, because on AI track\n// rows the matcher prompt asks for missing_skills as an ordered learning path.\nconst WINDOW_DAYS = 30;\nconst TOP_N = 15;\nconst cutoffMs = Date.now() - WINDOW_DAYS * 24 * 60 * 60 * 1000;\n\nconst rows = $input.all().map(i => i.json || {});\n\nfunction inWindow(row) {\n  const stamp = String(row.created_at || row.run_id || \"\").trim();\n  if (!stamp) return false;\n  const parsed = Date.parse(stamp);\n  return isFinite(parsed) && parsed >= cutoffMs;\n}\n\n// \"Power BI (advanced)\" and \"power bi\" are the same gap. Key on a normalized\n// form, but report back the surface form that appeared most often so the\n// message reads like the ads rather than like a slug.\nfunction normalize(skill) {\n  return String(skill || \"\")\n    .replace(/\\([^)]*\\)/g, \" \")\n    .replace(/[^a-zA-Z0-9+#./ -]/g, \" \")\n    .replace(/\\s+/g, \" \")\n    .trim()\n    .toLowerCase();\n}\n\nfunction tidyLabel(skill) {\n  return String(skill || \"\")\n    .replace(/\\([^)]*\\)/g, \" \")\n    .replace(/\\s+/g, \" \")\n    .replace(/[.,;:]+$/, \"\")\n    .trim();\n}\n\nconst recent = rows.filter(inWindow);\n\nconst tallies = {\n  analyst: new Map(),\n  ai: new Map()\n};\n\nconst stats = {\n  analyst: { jobs: 0, apply: 0, maybe: 0, scoreSum: 0 },\n  ai: { jobs: 0, apply: 0, maybe: 0, scoreSum: 0 }\n};\n\nfor (const row of recent) {\n  const track = String(row.track || \"analyst\").toLowerCase() === \"ai\" ? \"ai\" : \"analyst\";\n  const decision = String(row.decision || \"\").toLowerCase();\n\n  stats[track].jobs += 1;\n  if (decision === \"apply\") stats[track].apply += 1;\n  if (decision === \"maybe\") stats[track].maybe += 1;\n  stats[track].scoreSum += Number(row.match_score) || 0;\n\n  const skills = String(row.missing_skills || \"\")\n    .split(\";\")\n    .map(tidyLabel)\n    .filter(s => s.length > 1 && s.length <= 60);\n\n  // The same skill listed twice in one ad still counts once for that ad,\n  // otherwise one verbose job description drowns out ten concise ones.\n  const seenInRow = new Set();\n\n  for (const skill of skills) {\n    const key = normalize(skill);\n    if (!key || seenInRow.has(key)) continue;\n    seenInRow.add(key);\n\n    const entry = tallies[track].get(key) || { count: 0, labels: new Map() };\n    entry.count += 1;\n    entry.labels.set(skill, (entry.labels.get(skill) || 0) + 1);\n    tallies[track].set(key, entry);\n  }\n}\n\nfunction topSkills(track) {\n  return [...tallies[track].entries()]\n    .map(([key, entry]) => {\n      const label = [...entry.labels.entries()].sort((a, b) => b[1] - a[1])[0][0];\n      return { skill: label, count: entry.count };\n    })\n    .sort((a, b) => b.count - a.count || a.skill.localeCompare(b.skill))\n    .slice(0, TOP_N);\n}\n\nfunction summarize(track) {\n  const s = stats[track];\n  return {\n    jobs: s.jobs,\n    apply: s.apply,\n    maybe: s.maybe,\n    avgScore: s.jobs ? Math.round(s.scoreSum / s.jobs) : 0,\n    topSkills: topSkills(track)\n  };\n}\n\nreturn [{\n  json: {\n    windowDays: WINDOW_DAYS,\n    totalJobs: recent.length,\n    totalRows: rows.length,\n    analyst: summarize(\"analyst\"),\n    ai: summarize(\"ai\"),\n    // Gate for the IF node. Under a handful of ads the tallies are noise, and\n    // there is no point spending an LLM call summarizing noise.\n    hasEnoughData: recent.length >= 5\n  }\n}];\n"
+      },
+      "name": "Aggregate Skill Gaps",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        40,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "enough-data",
+              "leftValue": "={{ $json.hasEnoughData }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Enough Data?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        260,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds the two blocks of prompt text. Kept in a Code node rather than inline\n// in the HTTP node so the prompt stays readable and diffable.\nconst data = $input.first().json || {};\n\nfunction skillList(track) {\n  const skills = (data[track] && data[track].topSkills) || [];\n  if (skills.length === 0) return \"(nothing recorded)\";\n  return skills.map(s => s.skill + \" - \" + s.count + \" of \" + data[track].jobs + \" ads\").join(\"\\n\");\n}\n\nconst systemPrompt =\n  \"You are a blunt career coach. You are given a tally of skills a job seeker was \" +\n  \"told they were missing, counted across real job ads. Answer in plain text. \" +\n  \"No markdown, no headings, no bullet characters, no preamble.\";\n\nconst userPrompt =\n  \"Over the last \" + data.windowDays + \" days this person was matched against \" +\n  data.totalJobs + \" job ads.\\n\\n\" +\n\n  \"ANALYST TRACK (\" + data.analyst.jobs + \" ads, \" + data.analyst.apply +\n  \" rated Apply, average match \" + data.analyst.avgScore + \"/100)\\n\" +\n  \"Skills they were missing, most frequent first:\\n\" + skillList(\"analyst\") + \"\\n\\n\" +\n\n  \"AI TRACK (\" + data.ai.jobs + \" ads, \" + data.ai.apply +\n  \" rated Apply, average match \" + data.ai.avgScore + \"/100)\\n\" +\n  \"This is a deliberate move from analytics into AI, so these gaps are a study \" +\n  \"plan rather than a rejection.\\n\" +\n  \"Skills they were missing, most frequent first:\\n\" + skillList(\"ai\") + \"\\n\\n\" +\n\n  \"Write exactly three short paragraphs separated by a blank line, no labels:\\n\" +\n  \"1. The one analyst skill worth a week of study, and what in the counts points at it.\\n\" +\n  \"2. The one AI skill worth a week of study, and the smallest project that would \" +\n  \"prove it on a resume.\\n\" +\n  \"3. Anything else the counts say that is worth noticing - a gap that showed up on \" +\n  \"both tracks, a skill that has clearly become table stakes, or a gap that is not \" +\n  \"worth chasing.\\n\\n\" +\n  \"Be specific and name tools where the tally names them. Do not pad, do not read \" +\n  \"the numbers back, and do not invent skills that are not in the lists.\";\n\nreturn [{ json: { systemPrompt, userPrompt } }];\n"
+      },
+      "name": "Build Report Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.deepseek.com/chat/completions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "deepSeekApi",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({\n  model: \"deepseek-v4-flash\",\n  messages: [\n    { role: \"system\", content: $json.systemPrompt },\n    { role: \"user\", content: $json.userPrompt }\n  ],\n  temperature: 0.3,\n  stream: false\n}) }}",
+        "options": {
+          "timeout": 120000
+        }
+      },
+      "name": "Summarize with DeepSeek",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [
+        700,
+        -100
+      ],
+      "credentials": {
+        "deepSeekApi": {
+          "name": "YOUR_DEEPSEEK_CREDENTIAL"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// The DeepSeek node continues on failure, so a bad key or a rate limit still\n// produces the tallies, which are the part that actually matters.\nconst item = $input.first().json || {};\nconst data = $('Aggregate Skill Gaps').first().json || {};\n\n// Telegram HTML parse mode rejects unescaped &, < and >.\nfunction esc(text) {\n  return String(text === null || text === undefined ? \"\" : text)\n    .replace(/&/g, \"&amp;\")\n    .replace(/</g, \"&lt;\")\n    .replace(/>/g, \"&gt;\");\n}\n\nconst advice = String(\n  item.choices?.[0]?.message?.content ||\n  item.content?.[0]?.text ||\n  \"\"\n).trim();\n\nfunction block(title, track, limit) {\n  const t = data[track] || {};\n  const skills = (t.topSkills || []).slice(0, limit);\n\n  const lines = [\n    \"\",\n    \"<b>\" + title + \"</b> · \" + (t.jobs || 0) + \" ads · \" +\n      (t.apply || 0) + \" apply · avg \" + (t.avgScore || 0)\n  ];\n\n  if (skills.length === 0) {\n    lines.push(\"No gaps recorded.\");\n    return lines;\n  }\n\n  for (const s of skills) {\n    lines.push(esc(s.skill) + \" · \" + s.count);\n  }\n\n  return lines;\n}\n\nconst lines = [\n  \"<b>Skills gap</b> · last \" + (data.windowDays || 30) + \" days · \" +\n    (data.totalJobs || 0) + \" ads\"\n];\n\nlines.push(...block(\"Analyst\", \"analyst\", 8));\nlines.push(...block(\"AI\", \"ai\", 8));\n\nif (advice) {\n  lines.push(\"\");\n  lines.push(\"<b>What to do about it</b>\");\n  lines.push(esc(advice));\n}\n\nlet message = lines.join(\"\\n\");\n\n// Telegram hard-caps a message at 4096 characters.\nif (message.length > 3900) message = message.slice(0, 3900) + \"\\n…(truncated)\";\n\nreturn [{ json: { telegramMessage: message } }];\n"
+      },
+      "name": "Format Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        920,
+        -100
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "name": "Send Report",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1140,
+        -100
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const data = $input.first().json || {};\n\n// A quiet week is worth a message too. Silence here is indistinguishable from\n// the weekly workflow itself having stopped running.\nreturn [{\n  json: {\n    telegramMessage:\n      \"<b>Skills gap</b> · last \" + (data.windowDays || 30) + \" days\\n\\n\" +\n      \"Only \" + (data.totalJobs || 0) + \" scored ads in the window, which is not \" +\n      \"enough to tally. Worth checking that the daily matcher is still running and \" +\n      \"that both job board keys are alive.\"\n  }\n}];\n"
+      },
+      "name": "Build Quiet Week Notice",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        120
+      ]
+    },
+    {
+      "parameters": {
+        "chatId": "YOUR_TELEGRAM_CHAT_ID",
+        "text": "={{ $json.telegramMessage }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "disable_web_page_preview": true,
+          "parse_mode": "HTML"
+        }
+      },
+      "name": "Send Quiet Week Notice",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        700,
+        120
+      ],
+      "credentials": {
+        "telegramApi": {
+          "name": "YOUR_TELEGRAM_CREDENTIAL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Read Sheet Rows",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read Sheet Rows": {
+      "main": [
+        [
+          {
+            "node": "Aggregate Skill Gaps",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Aggregate Skill Gaps": {
+      "main": [
+        [
+          {
+            "node": "Enough Data?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Enough Data?": {
+      "main": [
+        [
+          {
+            "node": "Build Report Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build Quiet Week Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Report Prompt": {
+      "main": [
+        [
+          {
+            "node": "Summarize with DeepSeek",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize with DeepSeek": {
+      "main": [
+        [
+          {
+            "node": "Format Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Report": {
+      "main": [
+        [
+          {
+            "node": "Send Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Quiet Week Notice": {
+      "main": [
+        [
+          {
+            "node": "Send Quiet Week Notice",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}
