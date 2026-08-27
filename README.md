@@ -79,22 +79,6 @@ The job board APIs are free at this volume. The real cost is DeepSeek, and it is
 
 Firecrawl only runs when I actually ask about a job, so it is a couple of scrapes a day at most.
 
-## Screenshots
-
-Coming once I grab them. See `docs/screenshots/` for what goes here.
-
-<!-- Uncomment each line as you add the file:
-![Telegram digest](docs/screenshots/telegram-digest.png)
-![The results sheet](docs/screenshots/results-sheet.png)
-![Asking the bot about a job](docs/screenshots/telegram-reply.png)
--->
-
-## Things I would still fix
-
-- The API keys live in the node parameters rather than in n8n credentials. Adzuna needs two query parameters and the built in query auth credential only carries one, so it needs a workaround I have not done yet.
-- One resume for both tracks. An AI specific version would give much better feedback on those roles.
-- The scoring is keyword matching. It works, but it misses jobs that describe the same role in different words.
-- No tracking of what I actually applied to beyond a flag in the sheet.
 
 ## License
 
