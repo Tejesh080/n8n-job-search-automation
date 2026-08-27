@@ -4,11 +4,9 @@ A job hunting bot I built in n8n. It runs once a night, searches two job boards,
 
 I built it because I was checking job boards every morning and reading the same ads over and over. Half the roles were too senior, half I had already seen the day before, and the ones worth applying to were buried. So I made something to do the boring part.
 
-![Architecture](docs/architecture.svg)
-
-<!-- Once you add docs/screenshots/workflow-canvas.png, uncomment this:
 ![The workflow in n8n](docs/screenshots/workflow-canvas.png)
--->
+
+![Architecture](docs/architecture.svg)
 
 ## What it does
 
@@ -78,7 +76,6 @@ Almost nothing, which was the point.
 The job board APIs are free at this volume. The real cost is DeepSeek, and it is capped by design at 25 jobs a day no matter how many the searches return. Each job sends the resume plus the ad, so roughly 2,000 to 2,500 tokens in and a few hundred out. At off peak rates that lands somewhere around 50 cents a month. The resume sits at the front of every prompt, so a lot of that input hits the prompt cache and gets billed at a fraction of the normal rate.
 
 Firecrawl only runs when I actually ask about a job, so it is a couple of scrapes a day at most.
-
 
 ## License
 
